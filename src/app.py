@@ -1,23 +1,37 @@
-"""
-High School Management System API
+"""API for the Mergington High School extracurricular activities app."""
 
-A super simple FastAPI application that allows students to view and sign up
-for extracurricular activities at Mergington High School.
-"""
-
-from fastapi import FastAPI, HTTPException
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+import base64
+import binascii
+import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
+import secrets
+import time
+from typing import Optional
+
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
 
-# Mount the static files directory
 current_dir = Path(__file__).parent
-app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
-          "static")), name="static")
+TEACHER_CREDENTIALS_PATH = current_dir / "teachers.json"
+SESSION_COOKIE_NAME = "teacher_session"
+SESSION_DURATION_SECONDS = 8 * 60 * 60
+PASSWORD_HASH_ITERATIONS = 310_000
+configured_session_secret = os.environ.get("SESSION_SECRET")
+if configured_session_secret and len(configured_session_secret.encode("utf-8")) < 32:
+    raise RuntimeError("SESSION_SECRET must be at least 32 bytes.")
+SESSION_SECRET = configured_session_secret or secrets.token_urlsafe(32)
+SESSION_SECRET_BYTES = SESSION_SECRET.encode("utf-8")
+
+app.mount("/static", StaticFiles(directory=os.path.join(current_dir, "static")),
+          name="static")
 
 # In-memory activity database
 activities = {
@@ -88,8 +102,191 @@ def get_activities():
     return activities
 
 
+class TeacherLogin(BaseModel):
+    username: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+def hash_teacher_password(password: str, salt: bytes) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        PASSWORD_HASH_ITERATIONS,
+    ).hex()
+
+
+def verify_teacher_password(password: str, teacher: dict) -> bool:
+    salt = bytes.fromhex(teacher["salt"])
+    expected_hash = bytes.fromhex(teacher["password_hash"])
+    if len(salt) < 16 or len(expected_hash) != hashlib.sha256().digest_size:
+        return False
+    actual_hash = bytes.fromhex(hash_teacher_password(password, salt))
+    return hmac.compare_digest(actual_hash, expected_hash)
+
+
+def load_teacher_credentials() -> list[dict[str, str]]:
+    try:
+        content = TEACHER_CREDENTIALS_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher sign-in is not configured. Create src/teachers.json.",
+        ) from exc
+
+    try:
+        config = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher credentials are not valid JSON.",
+        ) from exc
+
+    teachers = config.get("teachers") if isinstance(config, dict) else None
+    if not isinstance(teachers, list):
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher credentials must contain a teachers list.",
+        )
+
+    usernames = set()
+    for teacher in teachers:
+        if (
+            not isinstance(teacher, dict)
+            or not isinstance(teacher.get("username"), str)
+            or not isinstance(teacher.get("salt"), str)
+            or not isinstance(teacher.get("password_hash"), str)
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="A teacher credential entry is invalid.",
+            )
+        if teacher["username"] in usernames:
+            raise HTTPException(
+                status_code=503,
+                detail="Teacher usernames must be unique.",
+            )
+        usernames.add(teacher["username"])
+        try:
+            salt = bytes.fromhex(teacher["salt"])
+            password_hash = bytes.fromhex(teacher["password_hash"])
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="A teacher credential entry is invalid.",
+            ) from exc
+        if len(salt) < 16 or len(password_hash) != hashlib.sha256().digest_size:
+            raise HTTPException(
+                status_code=503,
+                detail="A teacher credential entry is invalid.",
+            )
+
+    return teachers
+
+
+def create_teacher_session(username: str, now: Optional[int] = None) -> str:
+    issued_at = int(time.time()) if now is None else now
+    expires_at = issued_at + SESSION_DURATION_SECONDS
+    payload = f"{username}\n{expires_at}".encode("utf-8")
+    encoded_payload = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    signature = hmac.new(
+        SESSION_SECRET_BYTES,
+        encoded_payload.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{encoded_payload}.{signature}"
+
+
+def get_teacher_from_session(
+    session: Optional[str],
+    now: Optional[int] = None,
+) -> Optional[str]:
+    if not session:
+        return None
+
+    try:
+        encoded_payload, signature = session.rsplit(".", 1)
+        expected_signature = hmac.new(
+            SESSION_SECRET_BYTES,
+            encoded_payload.encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected_signature):
+            return None
+
+        padding = "=" * (-len(encoded_payload) % 4)
+        payload = base64.urlsafe_b64decode(encoded_payload + padding).decode("utf-8")
+        username, expires_at = payload.rsplit("\n", 1)
+        expires = int(expires_at)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        return None
+
+    current_time = int(time.time()) if now is None else now
+    if not username or expires <= current_time:
+        return None
+    return username
+
+
+def require_teacher(
+    teacher_session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> str:
+    username = get_teacher_from_session(teacher_session)
+    if username is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Teacher sign-in is required to manage activity registrations.",
+        )
+    return username
+
+
+@app.post("/auth/login")
+def teacher_login(credentials: TeacherLogin, request: Request, response: Response):
+    teachers = load_teacher_credentials()
+    teacher = next(
+        (item for item in teachers if item["username"] == credentials.username),
+        None,
+    )
+    if teacher is None or not verify_teacher_password(credentials.password, teacher):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=create_teacher_session(teacher["username"]),
+        max_age=SESSION_DURATION_SECONDS,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        path="/",
+    )
+    return {"username": teacher["username"]}
+
+
+@app.get("/auth/status")
+def teacher_status(
+    teacher_session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+):
+    username = get_teacher_from_session(teacher_session)
+    return {"authenticated": username is not None, "username": username}
+
+
+@app.post("/auth/logout")
+def teacher_logout(request: Request, response: Response):
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        path="/",
+    )
+    return {"message": "Signed out"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    teacher: str = Depends(require_teacher),
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +308,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    teacher: str = Depends(require_teacher),
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
